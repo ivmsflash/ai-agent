@@ -1,6 +1,7 @@
 """ПромТех — помощник инженера (API)."""
-
 from __future__ import annotations
+
+from langchain.mcp import MCPAdapter
 
 import json
 import logging
@@ -38,6 +39,8 @@ DATA_DIR = Path(os.getenv("DATA_DIR", Path(__file__).resolve().parent.parent / "
 OUTBOX_DIR = Path(os.getenv("OUTBOX_DIR", Path(__file__).resolve().parent.parent / "outbox"))
 MAX_STEPS = int(os.getenv("MAX_STEPS", "12"))
 WRITE_TOOLS = {"create_ticket_tool", "create_ticket"}
+
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
 
 log = logging.getLogger(__name__)
 
@@ -120,22 +123,9 @@ def _is_write(name: str) -> bool:
     return name in WRITE_TOOLS or name.replace("_tool", "") == "create_ticket"
 
 
-def _build_llm_and_tools(task: str = ""):
+async def _build_llm_and_tools(task: str = ""):
     from langchain_core.tools import tool
     from langchain_gigachat.chat_models import GigaChat
-
-    @tool(parse_docstring=True)
-    def get_equipment_status_tool(why: str, equipment_id: str) -> dict:
-        """Статус оборудования из оперативного учёта.
-
-        Вызывай ТОЛЬКО если пользователь уже назвал код оборудования в обращении.
-        Не подставляй код сам.
-
-        Args:
-            why: Одной фразой: зачем нужен этот шаг, исходя из задачи и прошлых результатов.
-            equipment_id: Код РОВНО как в обращении пользователя (из реестра).
-        """
-        return get_equipment_status(equipment_id, DATA_DIR)
 
     @tool(parse_docstring=True)
     def search_docs_tool(why: str, question: str) -> dict:
@@ -147,24 +137,16 @@ def _build_llm_and_tools(task: str = ""):
         """
         return search_docs(question, DATA_DIR)
 
-    @tool(parse_docstring=True)
-    def create_ticket_tool(why: str, equipment_id: str, problem: str, priority: str, reason: str) -> dict:
-        """Создать заявку на обслуживание. Требует подтверждения человека.
+    async with MCPAdapter(MCP_SERVER_URL) as adapter:
+        mcp_tools = await adapter.list_tools()
 
-        Вызывай только если код оборудования уже есть в обращении пользователя.
+    all_tools = mcp_tools + [search_docs_tool]
 
-        Args:
-            why: Одной фразой: почему по итогам прошлых шагов нужна заявка.
-            equipment_id: Код РОВНО из обращения пользователя.
-            problem: Описание проблемы.
-            priority: низкий | средний | высокий | критический.
-            reason: Основание из фактов инструментов.
-        """
-        return create_ticket(equipment_id, problem, priority, reason, DATA_DIR, OUTBOX_DIR)
+    if codes_mentioned_in_task(task, DATA_DIR):
+        visible = all_tools
+    else:
+        visible = [search_docs_tool]
 
-    tools = [get_equipment_status_tool, search_docs_tool, create_ticket_tool]
-    # Без кода в обращении модели нечего передавать в статус и заявку — не даём ей их вовсе.
-    visible = tools if codes_mentioned_in_task(task, DATA_DIR) else [search_docs_tool]
     llm = GigaChat(
         credentials=os.getenv("GIGACHAT_CREDENTIALS"),
         scope=os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
@@ -173,10 +155,10 @@ def _build_llm_and_tools(task: str = ""):
         temperature=0.0,
         max_tokens=700,
     ).bind_tools(visible)
-    return llm, {t.name: t for t in tools}
+    return llm, {t.name: t for t in all_tools}
 
 
-def _run_loop(
+async def _run_loop(
     messages: list,
     events: list,
     stats: dict,
@@ -186,7 +168,7 @@ def _run_loop(
     """Крутит агента до ответа, лимита или HITL на write."""
     from langchain_core.messages import ToolMessage
 
-    llm, by_name = _build_llm_and_tools(task)
+    llm, by_name = await _build_llm_and_tools(task)
 
     for step in range(start_step, MAX_STEPS + 1):
         msg = llm.invoke(messages)
@@ -362,7 +344,7 @@ def examples():
 
 
 @app.post("/api/runs")
-def start_run(body: StartRequest):
+async def start_run(body: StartRequest):
     if not _has_credentials():
         raise HTTPException(503, "Не задан GIGACHAT_CREDENTIALS")
 
@@ -397,7 +379,7 @@ def start_run(body: StartRequest):
 
     messages = [SystemMessage(content=_system_prompt(body.task)), HumanMessage(content=body.task)]
     try:
-        result = _run_loop(messages, events, run["stats"], task=body.task, start_step=1)
+        result = await _run_loop(messages, events, run["stats"], task=body.task, start_step=1)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, str(exc)) from exc
 
@@ -413,7 +395,7 @@ def start_run(body: StartRequest):
 
 
 @app.post("/api/runs/{run_id}/confirm")
-def confirm_run(run_id: str, body: ConfirmRequest):
+async def confirm_run(run_id: str, body: ConfirmRequest):
     from langchain_core.messages import ToolMessage
 
     run = RUNS.get(run_id)
@@ -427,7 +409,7 @@ def confirm_run(run_id: str, body: ConfirmRequest):
         _event("confirm", approved=body.approved, name=pending["name"], args=pending["args"])
     )
 
-    _, by_name = _build_llm_and_tools(run["task"])
+    _, by_name = await _build_llm_and_tools(run["task"])
     messages = run["_messages"]
     name, args = pending["name"], pending["args"]
 
@@ -454,7 +436,7 @@ def confirm_run(run_id: str, body: ConfirmRequest):
     )
 
     try:
-        cont = _run_loop(
+        cont = await _run_loop(
             messages,
             run["events"],
             run["stats"],
